@@ -166,8 +166,10 @@ JOBS = ("gmx", "mdrun", "orca", "mpirun", "mpiexec", "orted", "namd",
 APPS = {"chrome", "chromium", "firefox", "firefox-bin", "brave", "msedge",
         "slack", "teams", "zoom", "code", "spotify", "thunderbird",
         "soffice.bin", "evince", "eog", "vlc"}
+# Interpreters usually carry analyses or workflows (Snakemake, Nextflow, ...)
+INTERPRETERS = re.compile(r"python[\d.]*|pypy[\d.]*|java|R|Rscript|rsession|julia|perl")
 CRITICAL = {"systemd", "Xorg", "Xwayland", "gnome-shell", "gdm", "sshd",
-            "dbus-daemon", "NetworkManager", "bash", "zsh", "sh", "fish",
+            "dbus-daemon", "NetworkManager", "bash", "dash", "zsh", "sh", "fish",
             "tmux", "screen", "gnome-terminal-server"}
 
 
@@ -203,6 +205,8 @@ def classify(pid: str, name: str, session: set) -> str:
     user = int(os.environ.get("SUDO_UID", os.getuid()))
     if owner != user or name in CRITICAL:
         return "system"
+    if INTERPRETERS.fullmatch(name):
+        return "job"
     return "safe" if name in APPS else "caution"
 
 
