@@ -1,0 +1,587 @@
+#!/usr/bin/env python3
+"""labmem - Linux RAM / swap / VRAM monitor and cleaner.
+
+Requires: Python 3.8+ and rich (sudo apt install python3-rich).
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+
+try:
+    from rich import box
+    from rich.console import Console, Group
+    from rich.layout import Layout
+    from rich.live import Live
+    from rich.markup import escape
+    from rich.panel import Panel
+    from rich.progress_bar import ProgressBar
+    from rich.prompt import Confirm, IntPrompt, Prompt
+    from rich.table import Table
+except ImportError:
+    sys.exit("rich is missing. Install it with: sudo apt install python3-rich")
+
+console = Console()
+MIB = 1024 ** 2
+SAFETY_MARGIN = 1024 * MIB  # free RAM to keep beyond used swap
+
+
+@dataclass
+class Proc:
+    pid: str
+    name: str
+    bytes: int
+    count: int = 1
+    label: str = ""
+
+
+@dataclass
+class Gpu:
+    name: str
+    used: int
+    total: int
+
+
+# ---------------------------------------------------------------- readers
+def human(n: float) -> str:
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if abs(n) < 1024:
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.2f} {unit}"
+        n /= 1024
+    return f"{n:.2f} TiB"
+
+
+def read(path: str) -> str:
+    try:
+        with open(path, errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return ""
+
+
+def meminfo() -> dict:
+    out = {}
+    for line in read("/proc/meminfo").splitlines():
+        key, _, val = line.partition(":")
+        parts = val.split()
+        if parts:
+            out[key] = int(parts[0]) * (1024 if len(parts) > 1 else 1)
+    return out
+
+
+def swap_devices() -> list:
+    """Active swap areas as (path, used_bytes, size_bytes, priority)."""
+    devs = []
+    for line in read("/proc/swaps").splitlines()[1:]:
+        path, _type, size, used, prio = line.rsplit(None, 4)
+        path = path.replace("\\040", " ")
+        devs.append((path, int(used) * 1024, int(size) * 1024, int(prio)))
+    return devs
+
+
+def nvidia() -> tuple:
+    """NVIDIA GPUs and their processes (graphics and compute)."""
+    gpus, procs = [], {}
+    if not shutil.which("nvidia-smi"):
+        return gpus, procs
+    try:
+        xml = subprocess.run(["nvidia-smi", "-q", "-x"], capture_output=True,
+                             text=True, timeout=10, check=True).stdout
+        root = ET.fromstring(xml)
+    except (subprocess.SubprocessError, OSError, ET.ParseError):
+        return gpus, procs
+
+    def mib(text):
+        try:
+            return int(text.split()[0]) * MIB
+        except (AttributeError, ValueError, IndexError):
+            return 0
+
+    for g in root.findall("gpu"):
+        gpus.append(Gpu(g.findtext("product_name", "NVIDIA GPU"),
+                        mib(g.findtext("fb_memory_usage/used")),
+                        mib(g.findtext("fb_memory_usage/total"))))
+        for p in g.findall("processes/process_info"):
+            pid = p.findtext("pid", "?")
+            name = os.path.basename(
+                p.findtext("process_name", "?").split(" ")[0])
+            old = procs.get(pid)
+            size = mib(p.findtext("used_memory")) + (old.bytes if old else 0)
+            procs[pid] = Proc(pid, name, size)
+    return gpus, procs
+
+
+def amd() -> tuple:
+    """AMD GPUs through sysfs, per-process usage through DRM fdinfo."""
+    gpus, procs = [], {}
+    for dev in glob.glob("/sys/class/drm/card[0-9]*/device"):
+        total = read(f"{dev}/mem_info_vram_total").strip()
+        used = read(f"{dev}/mem_info_vram_used").strip()
+        if total.isdigit() and used.isdigit():
+            gpus.append(Gpu("AMD GPU", int(used), int(total)))
+    if not gpus:
+        return gpus, procs
+    seen = set()
+    for path in glob.glob("/proc/[0-9]*/fdinfo/*"):
+        text = read(path)
+        if "drm-memory-vram" not in text:
+            continue
+        info = dict(l.split(":", 1) for l in text.splitlines() if ":" in l)
+        client = (info.get("drm-pdev", "").strip(),
+                  info.get("drm-client-id", "").strip())
+        if client in seen:
+            continue
+        seen.add(client)
+        pid = path.split("/")[2]
+        size = int(info["drm-memory-vram"].split()[0]) * 1024
+        name = read(f"/proc/{pid}/comm").strip() or "?"
+        old = procs.get(pid)
+        procs[pid] = Proc(pid, name, size + (old.bytes if old else 0))
+    return gpus, procs
+
+
+def gpu_info() -> tuple:
+    n_gpus, n_procs = nvidia()
+    a_gpus, a_procs = amd()
+    return n_gpus + a_gpus, {**a_procs, **n_procs}
+
+
+LABELS = ["safe", "caution", "session", "system", "job"]
+JOBS = ("gmx", "mdrun", "orca", "mpirun", "mpiexec", "orted", "namd",
+        "vina", "autodock", "snakemake", "nextflow")
+APPS = {"chrome", "chromium", "firefox", "firefox-bin", "brave", "msedge",
+        "slack", "teams", "zoom", "code", "spotify", "thunderbird",
+        "soffice.bin", "evince", "eog", "vlc"}
+CRITICAL = {"systemd", "Xorg", "Xwayland", "gnome-shell", "gdm", "sshd",
+            "dbus-daemon", "NetworkManager", "bash", "zsh", "sh", "fish",
+            "tmux", "screen", "gnome-terminal-server"}
+
+
+def proc_name(pid: str, fallback: str) -> str:
+    """Executable name, so that browser helper processes group together."""
+    try:
+        exe = os.readlink(f"/proc/{pid}/exe")
+    except OSError:
+        return fallback
+    return os.path.basename(exe.replace(" (deleted)", "")) or fallback
+
+
+def ancestors() -> set:
+    found, pid = set(), os.getpid()
+    while pid > 1:
+        found.add(str(pid))
+        match = re.search(r"^PPid:\s+(\d+)", read(f"/proc/{pid}/status"), re.M)
+        pid = int(match.group(1)) if match else 0
+    return found
+
+
+def classify(pid: str, name: str, session: set) -> str:
+    low = name.lower()
+    if any(low == j or low.startswith((j + "_", j + ".", j + "-"))
+           for j in JOBS):
+        return "job"
+    if pid in session:
+        return "session"
+    try:
+        owner = os.stat(f"/proc/{pid}").st_uid
+    except OSError:
+        return "system"
+    user = int(os.environ.get("SUDO_UID", os.getuid()))
+    if owner != user or name in CRITICAL:
+        return "system"
+    return "safe" if name in APPS else "caution"
+
+
+def process_memory() -> tuple:
+    ram, swap = [], []
+    session = ancestors()
+    for path in glob.glob("/proc/[0-9]*/status"):
+        info = dict(l.split(":", 1) for l in read(path).splitlines()
+                    if ":" in l)
+        if "VmRSS" not in info:  # kernel thread or exited process
+            continue
+        pid = path.split("/")[2]
+        # PSS divides shared pages fairly; readable only for own processes.
+        info.update(l.split(":", 1) for l in
+                    read(f"/proc/{pid}/smaps_rollup").splitlines()[1:])
+        rss = info.get("Pss", info["VmRSS"])
+        swapped = info.get("SwapPss", info.get("VmSwap", "0"))
+        name = proc_name(pid, info.get("Name", "?").strip())
+        label = classify(pid, name, session)
+        ram.append(Proc(pid, name, int(rss.split()[0]) * 1024, label=label))
+        used = int(swapped.split()[0]) * 1024
+        if used:
+            swap.append(Proc(pid, name, used, label=label))
+    return ram, swap
+
+
+def top(procs: list, n: int, group: bool) -> list:
+    if group:
+        agg = {}
+        for p in procs:
+            g = agg.setdefault(p.name, Proc("-", p.name, 0, 0, p.label))
+            g.bytes += p.bytes
+            g.count += 1
+            if p.label and LABELS.index(p.label) > LABELS.index(g.label or "safe"):
+                g.label = p.label  # the most restrictive label wins
+        procs = list(agg.values())
+    return sorted(procs, key=lambda p: p.bytes, reverse=True)[:n]
+
+
+# ---------------------------------------------------------------- views
+def usage_table(gpus: list) -> Table:
+    mem = meminfo()
+    t = Table(box=box.ROUNDED, expand=True, title="Memory Distribution")
+    for col in ("Memory", "Total", "Used", "Free / Available"):
+        t.add_column(col, justify="left" if col == "Memory" else "right")
+    t.add_column("Usage", ratio=1, min_width=12)
+    t.add_column("%", justify="right")
+
+    def row(label, used, total):
+        pct = 100 * used / total if total else 0
+        colour = "green" if pct < 70 else "yellow" if pct < 90 else "red"
+        t.add_row(label, human(total), human(used), human(total - used),
+                  ProgressBar(total=100, completed=pct,
+                              complete_style=colour, finished_style=colour),
+                  f"[{colour}]{pct:.1f}[/]")
+
+    row("RAM", mem["MemTotal"] - mem["MemAvailable"], mem["MemTotal"])
+    if mem.get("SwapTotal"):
+        row("Swap", mem["SwapTotal"] - mem["SwapFree"], mem["SwapTotal"])
+    else:
+        t.add_row("Swap", "not configured", "-", "-", "", "-")
+    for i, g in enumerate(gpus):
+        row(f"VRAM {i}: {escape(g.name)}", g.used, g.total)
+    if not gpus:
+        t.add_row("VRAM", "no dedicated GPU detected", "-", "-", "", "-")
+    return t
+
+
+def detail_table() -> Table:
+    m = meminfo()
+    t = Table(box=box.ROUNDED, title="RAM Breakdown", expand=True)
+    t.add_column("Component")
+    t.add_column("Size", justify="right")
+    t.add_column("Meaning")
+    for label, value, note in (
+        ("Applications (anon)", m.get("AnonPages", 0), "program data"),
+        ("Page cache", m.get("Cached", 0) + m.get("Buffers", 0),
+         "mostly reclaimable"),
+        ("Shared / tmpfs", m.get("Shmem", 0), "not freed by cache drop"),
+        ("Slab reclaimable", m.get("SReclaimable", 0), "kernel cache"),
+        ("Slab unreclaimable", m.get("SUnreclaim", 0), "kernel, in use"),
+        ("Dirty", m.get("Dirty", 0), "waiting to reach disk"),
+        ("Completely free", m.get("MemFree", 0), "unused"),
+    ):
+        t.add_row(label, human(value), note)
+    return t
+
+
+def proc_table(title: str, procs: list, group: bool) -> Table:
+    t = Table(box=box.ROUNDED, title=title, expand=True)
+    t.add_column("Count" if group else "PID", justify="right")
+    t.add_column("Process", overflow="ellipsis", no_wrap=True, ratio=1)
+    t.add_column("Used", justify="right", no_wrap=True)
+    t.add_column("Label", no_wrap=True)
+    for p in procs:
+        t.add_row(str(p.count) if group else p.pid, escape(p.name),
+                  human(p.bytes), p.label or "-")
+    if not procs:
+        t.add_row("-", "none", "-", "-")
+    return t
+
+
+def proc_tables(n: int, group: bool, vram: dict) -> list:
+    ram, swap = process_memory()
+    return [proc_table(f"Top {n} RAM", top(ram, n, group), group),
+            proc_table(f"Top {n} Swap", top(swap, n, group), group),
+            proc_table(f"Top {n} VRAM",
+                       top(list(vram.values()), n, group), group)]
+
+
+def cmd_status(args) -> None:
+    gpus, vram = gpu_info()
+    console.print(usage_table(gpus))
+    for table in proc_tables(args.number, args.group, vram):
+        console.print(table)
+
+
+def cmd_monitor(args) -> None:
+    def render():
+        gpus, vram = gpu_info()
+        layout = Layout()
+        layout.split_column(Layout(name="top", size=len(gpus) + 8),
+                            Layout(name="bottom"))
+        layout["top"].update(usage_table(gpus))
+        tables = proc_tables(args.number, args.group, vram)
+        if console.width >= 120:
+            layout["bottom"].split_row(*(Layout(t) for t in tables))
+        else:
+            layout["bottom"].update(Group(*tables))
+        return layout
+
+    try:
+        with Live(render(), console=console, screen=True,
+                  auto_refresh=False) as live:
+            while True:
+                time.sleep(max(args.interval, 0.5))
+                live.update(render(), refresh=True)
+    except KeyboardInterrupt:
+        pass
+
+
+def cmd_doctor(args) -> None:
+    gpus, _ = gpu_info()
+    console.print(usage_table(gpus))
+    console.print(detail_table())
+    m = meminfo()
+    notes = []
+    avail = 100 * m["MemAvailable"] / m["MemTotal"]
+    notes.append(f"Available RAM: {avail:.0f}%" + (
+        " - low; close heavy applications." if avail < 10 else " - adequate."))
+    notes.append(f"vm.swappiness = {read('/proc/sys/vm/swappiness').strip()} "
+                 "(lower values make the kernel prefer keeping programs in RAM)")
+    psi = read("/proc/pressure/memory").splitlines()
+    if psi:
+        stall = float(psi[0].split("avg60=")[1].split()[0])
+        notes.append(f"Memory pressure (60 s): {stall}% - " + (
+            "processes are stalling for memory." if stall > 10 else "normal."))
+    if not swap_devices():
+        notes.append("No swap is active; the system may kill processes "
+                     "when RAM runs out.")
+    for path, used, size, prio in swap_devices():
+        notes.append(f"Swap {escape(path)}: {human(used)} of {human(size)}, "
+                     f"priority {prio}")
+    console.print(Panel("\n".join(notes), title="Diagnosis",
+                        box=box.ROUNDED))
+
+
+# ---------------------------------------------------------------- actions
+def as_root(cmd: list) -> list:
+    return cmd if os.geteuid() == 0 else ["sudo"] + cmd
+
+
+def run(cmd: list, **kwargs) -> bool:
+    return subprocess.run(as_root(cmd), **kwargs).returncode == 0
+
+
+def clear_swap(force: bool) -> None:
+    devs = swap_devices()
+    used = sum(d[1] for d in devs)
+    if not used:
+        console.print("Swap is already empty.")
+        return
+    available = meminfo()["MemAvailable"]
+    if available < used + SAFETY_MARGIN:
+        console.print(f"[yellow]Swap used: {human(used)}; available RAM: "
+                      f"{human(available)}.[/]")
+        if not force:
+            console.print("[red]Swap not cleared: insufficient RAM.[/] "
+                          "Close some applications first.")
+            return
+        console.print("[red]--force: processes may be killed.[/]")
+
+    # Ctrl+C is ignored so that swap is never left disabled half-way.
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        for path, dev_used, _size, prio in devs:
+            if not dev_used:
+                continue
+            with console.status(f"Clearing {escape(path)} "
+                                f"({human(dev_used)}); this may take a while"):
+                off = run(["swapoff", path])
+            # Re-enable this exact area with its original priority.
+            prio_args = ["-p", str(prio)] if prio >= 0 else []
+            if not off:
+                console.print(f"[red]swapoff failed for {escape(path)}[/]")
+            elif run(["swapon"] + prio_args + [path]):
+                console.print(f"[green]Cleared {escape(path)}[/]")
+            else:
+                console.print(f"[bold red]Re-enable manually: sudo swapon "
+                              f"{escape(path)}[/]")
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+def cmd_clean(args) -> None:
+    do_cache = args.target in ("all", "cache")
+    do_swap = args.target in ("all", "swap")
+    if args.dry_run:
+        plan = []
+        if do_cache:
+            plan.append("sync, then write 3 to /proc/sys/vm/drop_caches")
+        if do_swap:
+            used = sum(d[1] for d in swap_devices())
+            safe = meminfo()["MemAvailable"] >= used + SAFETY_MARGIN
+            plan.append(f"cycle swap holding {human(used)} "
+                        f"(safety check: {'pass' if safe else 'fail'})")
+        console.print(Panel("\n".join(plan), title="Dry run (no changes)",
+                            box=box.ROUNDED))
+        return
+    if os.geteuid() != 0 and subprocess.run(["sudo", "-v"]).returncode:
+        console.print("[red]sudo authentication failed.[/]")
+        return
+
+    before = meminfo()
+    if do_cache:
+        os.sync()
+        if run(["tee", "/proc/sys/vm/drop_caches"], input="3\n",
+               text=True, stdout=subprocess.DEVNULL):
+            console.print("[green]Kernel caches dropped.[/]")
+        else:
+            console.print("[red]Could not drop caches.[/]")
+    if do_swap:
+        clear_swap(args.force)
+    time.sleep(1)
+    after = meminfo()
+
+    t = Table(box=box.ROUNDED, title="Before and After")
+    for col in ("Metric", "Before", "After"):
+        t.add_column(col, justify="right")
+    for label, key in (("Available RAM", "MemAvailable"),
+                       ("Completely free RAM", "MemFree"),
+                       ("Page cache", "Cached")):
+        t.add_row(label, human(before[key]), human(after[key]))
+    t.add_row("Swap used",
+              human(before["SwapTotal"] - before["SwapFree"]),
+              human(after["SwapTotal"] - after["SwapFree"]))
+    console.print(t)
+
+
+def cmd_kill(args) -> None:
+    pid = args.pid
+    name = read(f"/proc/{pid}/comm").strip()
+    if pid <= 1 or pid == os.getpid() or not name:
+        console.print(f"[red]PID {pid} is invalid or protected.[/]")
+        return
+    label = classify(str(pid), proc_name(str(pid), name), ancestors())
+    if label not in ("safe", "caution"):
+        console.print(f"[red]Refused: PID {pid} is labelled '{label}'.[/]")
+        return
+    if not Confirm.ask(f"Terminate {escape(name)} (PID {pid})? Unsaved work "
+                       "will be lost", default=False):
+        return
+    sig = signal.SIGKILL if args.force else signal.SIGTERM
+    try:
+        os.kill(pid, sig)
+        console.print(f"[green]{sig.name} sent.[/]")
+    except PermissionError:
+        console.print("[red]Permission denied; this process belongs to "
+                      "another user.[/]")
+    except ProcessLookupError:
+        console.print("The process has already exited.")
+
+
+def size_arg(text: str) -> int:
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([mg])(i?b)?\s*", text, re.I)
+    if not match:
+        raise argparse.ArgumentTypeError("use a size such as 4G or 512M")
+    return int(float(match[1]) * MIB * (1024 if match[2].lower() == "g" else 1))
+
+
+def cmd_free(args) -> None:
+    """Suggest what to close to reach the target. Nothing is killed."""
+    available = meminfo()["MemAvailable"]
+    need = args.size - available
+    if need <= 0:
+        console.print(f"{human(available)} is already available.")
+        return
+    groups = [g for g in top(process_memory()[0], 10 ** 6, True)
+              if g.label in ("safe", "caution") and g.bytes >= 50 * MIB]
+    groups.sort(key=lambda g: (LABELS.index(g.label), -g.bytes))
+    picks, total = [], 0
+    for g in groups:
+        if total >= need:
+            break
+        picks.append(g)
+        total += g.bytes
+    for g in list(picks):  # drop picks that turn out to be unnecessary
+        if total - g.bytes >= need:
+            picks.remove(g)
+            total -= g.bytes
+    console.print(proc_table("Consider closing", picks, True))
+    console.print(f"Estimated available afterwards: {human(available + total)}"
+                  + ("" if total >= need else " (target not reachable)"))
+
+
+# ---------------------------------------------------------------- entry
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="labmem", description="RAM, swap and VRAM monitor and cleaner")
+    sub = p.add_subparsers(dest="command")
+
+    def view(name, func, text):
+        s = sub.add_parser(name, help=text)
+        s.add_argument("-n", "--number", type=int, default=5,
+                       help="processes per table")
+        s.add_argument("-g", "--group", action="store_true",
+                       help="combine processes with the same name")
+        s.set_defaults(func=func)
+        return s
+
+    view("status", cmd_status, "usage and top processes")
+    view("monitor", cmd_monitor, "live view").add_argument(
+        "-i", "--interval", type=float, default=2.0)
+    s = sub.add_parser("clean", help="drop caches and/or clear swap")
+    s.add_argument("target", nargs="?", default="all",
+                   choices=("all", "cache", "swap"))
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--force", action="store_true",
+                   help="override the swap safety check")
+    s.set_defaults(func=cmd_clean)
+    sub.add_parser("doctor", help="breakdown and diagnosis").set_defaults(
+        func=cmd_doctor)
+    s = sub.add_parser("free", help="suggest what to close, e.g. free 4G")
+    s.add_argument("size", type=size_arg, help="RAM wanted as available")
+    s.set_defaults(func=cmd_free)
+    s = sub.add_parser("kill", help="terminate a process (frees RAM/VRAM)")
+    s.add_argument("pid", type=int)
+    s.add_argument("--force", action="store_true", help="use SIGKILL")
+    s.set_defaults(func=cmd_kill)
+    return p
+
+
+def menu() -> None:
+    p = parser()
+    choices = {"1": ["status"], "2": ["status", "-g"], "3": ["monitor"],
+               "4": ["clean"], "5": ["clean", "cache"],
+               "6": ["clean", "swap"], "7": ["doctor"], "8": ["kill"]}
+    text = ("1 Status            2 Status (grouped)   3 Live monitor\n"
+            "4 Clean all         5 Drop cache only    6 Clear swap only\n"
+            "7 Doctor            8 Kill a process     0 Exit")
+    while True:
+        console.print(Panel(text, title="labmem", box=box.ROUNDED))
+        choice = Prompt.ask("Choice", choices=["0", *choices], default="1")
+        if choice == "0":
+            return
+        argv = list(choices[choice])
+        if choice == "8":
+            argv.append(str(IntPrompt.ask("PID")))
+        args = p.parse_args(argv)
+        args.func(args)
+
+
+def main() -> None:
+    if not os.path.exists("/proc/meminfo"):
+        sys.exit("labmem works only on Linux.")
+    args = parser().parse_args()
+    try:
+        if args.command:
+            args.func(args)
+        else:
+            menu()
+    except (KeyboardInterrupt, EOFError):
+        console.print("\nExited.")
+
+
+if __name__ == "__main__":
+    main()

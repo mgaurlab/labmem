@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# labmem-clean - drop kernel caches and safely clear swap
+# Usage: labmem-clean [--swap-only] [--dry-run] [--force] [-h]
+set -euo pipefail
+export LC_ALL=C
+
+MARGIN_KB=$((1024 * 1024))   # RAM to keep free beyond used swap (1 GiB)
+SWAP_ONLY=false DRY_RUN=false FORCE=false
+
+for arg in "$@"; do
+    case $arg in
+        --swap-only) SWAP_ONLY=true ;;
+        --dry-run)   DRY_RUN=true ;;
+        --force)     FORCE=true ;;
+        -h|--help)   echo "Usage: labmem-clean [--swap-only] [--dry-run] [--force]"; exit 0 ;;
+        *)           echo "Unknown option: $arg" >&2; exit 2 ;;
+    esac
+done
+
+mem()   { awk -v k="$1:" '$1 == k {print $2}' /proc/meminfo; }
+human() { awk -v k="$1" 'BEGIN {if (k >= 1048576) printf "%.2f GiB", k/1048576; else printf "%.0f MiB", k/1024}'; }
+SUDO=""; if [[ $EUID -ne 0 ]]; then SUDO="sudo"; fi
+
+echo "=== Memory before ==="; free -h; echo
+
+if ! $DRY_RUN && [[ -n $SUDO ]]; then sudo -v; fi
+
+if ! $SWAP_ONLY; then
+    if $DRY_RUN; then
+        echo "[dry-run] Would sync and drop caches."
+    else
+        sync
+        echo 3 | $SUDO tee /proc/sys/vm/drop_caches >/dev/null
+        echo "Caches dropped."
+    fi
+fi
+
+# Only MemAvailable is used: it already includes free RAM.
+available=$(mem MemAvailable)
+used=$(( $(mem SwapTotal) - $(mem SwapFree) ))
+echo "Available RAM: $(human "$available")"
+echo "Used swap:     $(human "$used")"
+
+status=0
+if (( used == 0 )); then
+    echo "Swap is already empty."
+elif (( available < used + MARGIN_KB )) && ! $FORCE; then
+    echo "Swap NOT cleared: not enough available RAM." >&2
+    status=1
+else
+    # Each area is cycled separately, so swap missing from /etc/fstab is restored.
+    mapfile -t areas < <(awk 'NR > 1 && $4 > 0 {print $1, $5}' /proc/swaps)
+    trap '' INT TERM HUP    # never stop with swap left disabled
+    for area in "${areas[@]}"; do
+        read -r dev prio <<< "$area"
+        dev=$(printf '%b' "${dev//\\/\\0}")   # decode spaces in paths
+        opts=(); if (( prio >= 0 )); then opts=(-p "$prio"); fi
+        if $DRY_RUN; then
+            echo "[dry-run] Would clear $dev"
+        elif ! $SUDO swapoff "$dev"; then
+            echo "Could not disable $dev" >&2; status=1
+        elif $SUDO swapon "${opts[@]}" "$dev"; then
+            echo "Cleared $dev"
+        else
+            echo "Re-enable manually: sudo swapon $dev" >&2; status=1
+        fi
+    done
+    trap - INT TERM HUP
+fi
+
+echo; echo "=== Memory after ==="; free -h
+exit "$status"
