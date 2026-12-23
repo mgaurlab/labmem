@@ -152,7 +152,12 @@ def amd() -> tuple:
 def gpu_info() -> tuple:
     n_gpus, n_procs = nvidia()
     a_gpus, a_procs = amd()
-    return n_gpus + a_gpus, {**a_procs, **n_procs}
+    procs = {**a_procs, **n_procs}
+    session = ancestors()
+    for p in procs.values():
+        p.name = proc_name(p.pid, p.name)
+        p.label = classify(p.pid, p.name, session)
+    return n_gpus + a_gpus, procs
 
 
 LABELS = ["safe", "caution", "session", "system", "job"]
@@ -311,8 +316,16 @@ def proc_tables(n: int, group: bool, vram: dict) -> list:
 def cmd_status(args) -> None:
     gpus, vram = gpu_info()
     console.print(usage_table(gpus))
-    for table in proc_tables(args.number, args.group, vram):
-        console.print(table)
+    tables = proc_tables(args.number, args.group, vram)
+    if console.width >= 180:
+        grid = Table.grid(expand=True, padding=(0, 1))
+        for _ in tables:
+            grid.add_column(ratio=1)
+        grid.add_row(*tables)
+        console.print(grid)
+    else:
+        for table in tables:
+            console.print(table)
 
 
 def cmd_monitor(args) -> None:
@@ -554,10 +567,12 @@ def menu() -> None:
     p = parser()
     choices = {"1": ["status"], "2": ["status", "-g"], "3": ["monitor"],
                "4": ["clean"], "5": ["clean", "cache"],
-               "6": ["clean", "swap"], "7": ["doctor"], "8": ["kill"]}
+               "6": ["clean", "swap"], "7": ["doctor"], "8": ["kill"],
+               "9": ["free"]}
     text = ("1 Status            2 Status (grouped)   3 Live monitor\n"
             "4 Clean all         5 Drop cache only    6 Clear swap only\n"
-            "7 Doctor            8 Kill a process     0 Exit")
+            "7 Doctor            8 Kill a process     9 Plan free RAM\n"
+            "0 Exit")
     while True:
         console.print(Panel(text, title="labmem", box=box.ROUNDED))
         choice = Prompt.ask("Choice", choices=["0", *choices], default="1")
@@ -566,7 +581,12 @@ def menu() -> None:
         argv = list(choices[choice])
         if choice == "8":
             argv.append(str(IntPrompt.ask("PID")))
-        args = p.parse_args(argv)
+        elif choice == "9":
+            argv.append(Prompt.ask("RAM wanted (e.g. 8G)", default="8G"))
+        try:
+            args = p.parse_args(argv)
+        except SystemExit:  # invalid input; return to the menu
+            continue
         args.func(args)
 
 
